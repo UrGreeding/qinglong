@@ -23,9 +23,6 @@ permissions:
   contents: read
   packages: write
 
-env:
-  IMAGE: ghcr.io/${{ github.repository_owner }}/qinglong
-
 jobs:
   sync-build:
     runs-on: ubuntu-latest
@@ -48,6 +45,8 @@ jobs:
           git merge --no-edit upstream/master
           version=$(node -p "require('./package.json').version")
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Registry paths must be lowercase; the owner name may not be.
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/qinglong" >> "$GITHUB_OUTPUT"
           echo "source=lite-$version-$theirs-$ours" >> "$GITHUB_OUTPUT"
           # The image reuses the official frontend and node_modules.
           drift=$(git diff --name-only upstream/master HEAD -- package.json pnpm-lock.yaml src/ patches/)
@@ -66,7 +65,7 @@ jobs:
         id: need
         run: |
           if [ "${{ inputs.force }}" != "true" ] &&
-            docker manifest inspect "$IMAGE:${{ steps.sync.outputs.source }}" > /dev/null 2>&1; then
+            docker manifest inspect "${{ steps.sync.outputs.image }}:${{ steps.sync.outputs.source }}" > /dev/null 2>&1; then
             echo "build=false" >> "$GITHUB_OUTPUT"
             echo "Already published ${{ steps.sync.outputs.source }}"
           else
@@ -103,6 +102,6 @@ jobs:
           push: true
           build-args: QL_VERSION=${{ steps.sync.outputs.version }}
           tags: |
-            ${{ env.IMAGE }}:lite
-            ${{ env.IMAGE }}:lite-${{ steps.sync.outputs.version }}
-            ${{ env.IMAGE }}:${{ steps.sync.outputs.source }}
+            ${{ steps.sync.outputs.image }}:lite
+            ${{ steps.sync.outputs.image }}:lite-${{ steps.sync.outputs.version }}
+            ${{ steps.sync.outputs.image }}:${{ steps.sync.outputs.source }}
