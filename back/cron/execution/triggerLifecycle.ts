@@ -99,7 +99,8 @@ export class TriggerLifecycle {
           source,
           scheduledAt,
           now,
-          owner: process.env.SERVICE_TYPE || 'http',
+          // A combined worker records as HTTP and recovers both roles at boot.
+          owner: process.env.SERVICE_TYPE === 'grpc' ? 'grpc' : 'http',
         },
         transaction,
         type: QueryTypes.BULKUPDATE,

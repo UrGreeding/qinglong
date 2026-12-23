@@ -185,3 +185,38 @@ test('failed exit settlement preserves the durable stop snapshot and rolls back 
   assert.equal(pending.signalled, 0);
   assert.deepEqual(JSON.parse(pending.targets), targets);
 });
+
+test('a combined worker records triggers under a role its restart recovery covers', async (t) => {
+  const previous = process.env.SERVICE_TYPE;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SERVICE_TYPE;
+    else process.env.SERVICE_TYPE = previous;
+  });
+  const { lifecycle, rows } = await fixture(t);
+  for (const [id, role] of [
+    ['split-grpc', 'grpc'],
+    ['split-http', 'http'],
+    ['combined', 'all'],
+  ]) {
+    process.env.SERVICE_TYPE = role;
+    await lifecycle.enqueue(id, 1, 'node', 100, 100);
+  }
+  assert.deepEqual(
+    (await rows()).map((row) => [row.id, row.owner]),
+    [
+      ['combined', 'http'],
+      ['split-grpc', 'grpc'],
+      ['split-http', 'http'],
+    ],
+  );
+  // The combined worker recovers both roles at boot.
+  for (const role of ['grpc', 'http']) await lifecycle.interrupt(role);
+  assert.deepEqual(
+    (await rows()).map((row) => [row.id, row.state]),
+    [
+      ['combined', 'skipped'],
+      ['split-grpc', 'skipped'],
+      ['split-http', 'skipped'],
+    ],
+  );
+});

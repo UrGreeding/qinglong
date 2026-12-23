@@ -13,13 +13,20 @@ const source = ts.createSourceFile(
 const application = source.statements.find(
   (node) => ts.isClassDeclaration(node) && node.name.text === 'Application',
 );
-const method = application.members.find(
-  (node) => node.name?.getText(source) === 'startMasterProcess',
-);
+// The primary's supervision is split across these methods.
+const methods = [
+  'startMasterProcess',
+  'startSplitWorkers',
+  'restartGrpcWorker',
+].map((name) => {
+  const method = application.members.find(
+    (node) => node.name?.getText(source) === name,
+  );
+  assert.ok(method, `missing Application.${name}`);
+  return method.getText(source);
+});
 const compiled = ts.transpileModule(
-  `class Application { ${method.getText(
-    source,
-  )} }\nmodule.exports = Application;`,
+  `class Application { ${methods.join('\n')} }\nmodule.exports = Application;`,
   {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,
@@ -104,3 +111,64 @@ for (const [arch, armVersion, mode, timeout] of [
     ]);
   });
 }
+
+function primary(env) {
+  const cluster = new EventEmitter();
+  const module = { exports: {} };
+  const logger = { info() {}, warn() {}, error() {} };
+  new Function('module', 'cluster', 'Logger', 'errStack', 'process', compiled)(
+    module,
+    cluster,
+    logger,
+    String,
+    {
+      arch: 'arm64',
+      env,
+      config: { variables: {} },
+      exit() {
+        assert.fail('unexpected application exit');
+      },
+    },
+  );
+  const app = new module.exports();
+  app.workerMetadataMap = new Map();
+  const forks = [];
+  app.forkWorker = (serviceType) => {
+    const worker = {
+      id: forks.length + 1,
+      process: { pid: 100 + forks.length },
+    };
+    forks.push({ serviceType, worker });
+    app.workerMetadataMap.set(worker.id, { serviceType });
+    return worker;
+  };
+  app.waitForWorkerReady = () => new Promise(() => {});
+  app.setupMasterShutdown = () => {};
+  return { app, cluster, forks };
+}
+
+test('combined worker mode forks one worker and restarts it without waiting', () => {
+  const { app, cluster, forks } = primary({ QL_COMBINED_WORKER: 'true' });
+  app.startMasterProcess();
+  assert.deepEqual(
+    forks.map((fork) => fork.serviceType),
+    ['all'],
+  );
+  assert.equal(app.httpWorker, forks[0].worker);
+  cluster.emit('exit', forks[0].worker, 1);
+  assert.deepEqual(
+    forks.map((fork) => fork.serviceType),
+    ['all', 'all'],
+  );
+  assert.equal(app.httpWorker, forks[1].worker);
+  assert.equal(app.workerMetadataMap.has(forks[0].worker.id), false);
+});
+
+test('split workers remain the default', () => {
+  const { app, forks } = primary({});
+  app.startMasterProcess();
+  assert.deepEqual(
+    forks.map((fork) => fork.serviceType),
+    ['grpc'],
+  );
+});

@@ -112,7 +112,9 @@ import_config "$@"
 fix_config
 
 # Try to initialize PM2, but don't fail if it doesn't work
-pm2 l &>/dev/null || log_with_style "WARN" "PM2 初始化可能失败，将在启动时尝试使用备用方案"
+if [[ "$QL_PANEL_MANAGER" != "node" ]]; then
+  pm2 l &>/dev/null || log_with_style "WARN" "PM2 初始化可能失败，将在启动时尝试使用备用方案"
+fi
 
 log_with_style "INFO" "⚙️  2. 启动 pm2 服务..."
 reload_pm2
@@ -128,6 +130,25 @@ if [[ $EnableExtraShell == true ]]; then
 fi
 
 log_with_style "SUCCESS" "🎉  容器启动成功!"
+
+# Without PM2, restart the panel if its primary process disappears. Panel
+# restarts and upgrades stop it briefly, so require two misses and skip while
+# one of them is running.
+watch_direct_panel() {
+  local panel="node.*static/build/app.js"
+  local busy="shell/update.sh|shell/upgrade.cjs|upgrade-hooks-"
+  while sleep 30; do
+    pgrep -f "$panel" >/dev/null 2>&1 && continue
+    sleep 20
+    pgrep -f "$panel" >/dev/null 2>&1 && continue
+    pgrep -f "$busy" >/dev/null 2>&1 && continue
+    log_with_style "WARN" "面板进程已退出，正在重新启动..."
+    reload_pm2
+  done
+}
+if [[ "$QL_PANEL_MANAGER" == "node" ]]; then
+  watch_direct_panel &
+fi
 
 # 自动检测调度模式：有 crond 二进制 → system 模式，否则 node 模式
 if [ -z "$QL_SCHEDULER" ]; then

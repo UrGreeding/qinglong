@@ -17,6 +17,11 @@ interface WorkerMetadata {
   startTime: Date;
 }
 
+// Trigger history ownership stays per role; a combined worker owns both.
+function workerRoles(serviceType: string): string[] {
+  return serviceType === 'all' ? ['grpc', 'http'] : [serviceType];
+}
+
 class Application {
   private httpServerService?: HttpServerService;
   private grpcServerService?: GrpcServerService;
@@ -54,6 +59,44 @@ class Application {
         ) === 6)
         ? 120000
         : 30000;
+    if (process.env.QL_COMBINED_WORKER === 'true') {
+      // Low-memory mode: one worker hosts both the scheduler (gRPC) and the
+      // panel (HTTP), so their shared modules and V8 heap exist only once.
+      // The primary still restarts that worker when it exits.
+      this.httpWorker = this.forkWorker('all');
+    } else {
+      this.startSplitWorkers(readyTimeout);
+    }
+
+    cluster.on('exit', (worker, code, signal) => {
+      const metadata = this.workerMetadataMap.get(worker.id);
+      if (metadata) {
+        if (!this.isShuttingDown) {
+          Logger.error(
+            `${metadata.serviceType} worker ${worker.process.pid} died (${
+              signal || code
+            }). Restarting...`,
+          );
+          if (metadata.serviceType === 'grpc') {
+            this.restartGrpcWorker(readyTimeout);
+          } else {
+            // HTTP or combined worker: just restart it
+            const newWorker = this.forkWorker(metadata.serviceType);
+            this.httpWorker = newWorker;
+            Logger.info(
+              `Restarted ${metadata.serviceType} worker (PID: ${newWorker.process.pid})`,
+            );
+          }
+        }
+
+        this.workerMetadataMap.delete(worker.id);
+      }
+    });
+
+    this.setupMasterShutdown();
+  }
+
+  private startSplitWorkers(readyTimeout: number) {
     // Fork gRPC worker first and wait for it to be ready
     const grpcWorker = this.forkWorker('grpc');
 
@@ -69,62 +112,34 @@ class Application {
         );
         process.exit(1);
       });
+  }
 
-    cluster.on('exit', (worker, code, signal) => {
-      const metadata = this.workerMetadataMap.get(worker.id);
-      if (metadata) {
-        if (!this.isShuttingDown) {
-          Logger.error(
-            `${metadata.serviceType} worker ${worker.process.pid} died (${
-              signal || code
-            }). Restarting...`,
-          );
-          // If gRPC worker died, restart it and wait for it to be ready
-          if (metadata.serviceType === 'grpc') {
-            try {
-              this.httpWorker?.send('scheduler-unavailable');
-            } catch (error) {
-              Logger.warn('Unable to notify HTTP worker of scheduler exit');
-            }
-            const newGrpcWorker = this.forkWorker('grpc');
-            this.waitForWorkerReady(newGrpcWorker, readyTimeout)
-              .then(() => {
-                Logger.info('gRPC worker restarted and ready');
-                // Re-register cron jobs by notifying the HTTP worker
-                if (this.httpWorker) {
-                  try {
-                    this.httpWorker.send('reregister-crons');
-                    Logger.info('Sent reregister-crons message to HTTP worker');
-                  } catch (error) {
-                    Logger.error(
-                      `Failed to send reregister-crons message:\n${errStack(
-                        error,
-                      )}`,
-                    );
-                  }
-                }
-              })
-              .catch((error) => {
-                Logger.error(
-                  `Failed to restart gRPC worker:\n${errStack(error)}`,
-                );
-                process.exit(1);
-              });
-          } else {
-            // For HTTP worker, just restart it
-            const newWorker = this.forkWorker(metadata.serviceType);
-            this.httpWorker = newWorker;
-            Logger.info(
-              `Restarted ${metadata.serviceType} worker (PID: ${newWorker.process.pid})`,
+  private restartGrpcWorker(readyTimeout: number) {
+    try {
+      this.httpWorker?.send('scheduler-unavailable');
+    } catch (error) {
+      Logger.warn('Unable to notify HTTP worker of scheduler exit');
+    }
+    const newGrpcWorker = this.forkWorker('grpc');
+    this.waitForWorkerReady(newGrpcWorker, readyTimeout)
+      .then(() => {
+        Logger.info('gRPC worker restarted and ready');
+        // Re-register cron jobs by notifying the HTTP worker
+        if (this.httpWorker) {
+          try {
+            this.httpWorker.send('reregister-crons');
+            Logger.info('Sent reregister-crons message to HTTP worker');
+          } catch (error) {
+            Logger.error(
+              `Failed to send reregister-crons message:\n${errStack(error)}`,
             );
           }
         }
-
-        this.workerMetadataMap.delete(worker.id);
-      }
-    });
-
-    this.setupMasterShutdown();
+      })
+      .catch((error) => {
+        Logger.error(`Failed to restart gRPC worker:\n${errStack(error)}`);
+        process.exit(1);
+      });
   }
 
   private waitForWorkerReady(worker: Worker, timeoutMs: number): Promise<void> {
@@ -199,12 +214,16 @@ class Application {
         }
       });
 
-    if (serviceType === 'http')
+    if (serviceType === 'http' || serviceType === 'all')
       worker.on('message', (msg) => {
         if (msg?.type !== 'cancel-queued-triggers') return;
         for (const [id, meta] of this.workerMetadataMap) {
           const target = cluster.workers?.[id];
-          if (meta.serviceType === 'grpc' && target?.isConnected())
+          // The combined worker hosts the scheduler queue itself.
+          if (
+            (meta.serviceType === 'grpc' || meta.serviceType === 'all') &&
+            target?.isConnected()
+          )
             target.send(msg);
         }
       });
@@ -282,7 +301,7 @@ class Application {
 
   private async startWorkerProcess() {
     const serviceType = process.env.SERVICE_TYPE;
-    if (!serviceType || !['http', 'grpc'].includes(serviceType)) {
+    if (!serviceType || !['http', 'grpc', 'all'].includes(serviceType)) {
       Logger.error('[boot] Invalid SERVICE_TYPE:', serviceType);
       process.exit(1);
     }
@@ -295,10 +314,11 @@ class Application {
         () => import('./cron/history'),
       );
       const history = triggerHistory();
-      await startupStage('history.recover', () =>
-        history.interrupt(serviceType),
-      );
-      if (serviceType === 'http') {
+      // A combined worker owns both roles, including rows left by split workers.
+      for (const role of workerRoles(serviceType))
+        await startupStage('history.recover', () => history.interrupt(role));
+      if (serviceType === 'all') await this.startGrpcService();
+      if (serviceType === 'http' || serviceType === 'all') {
         await this.startHttpService();
         const retryExits = async () => {
           try {
@@ -315,6 +335,7 @@ class Application {
       } else {
         await this.startGrpcService();
       }
+      this.setupWorkerShutdown(serviceType);
 
       process.send?.('ready');
     } catch (error) {
@@ -348,7 +369,6 @@ class Application {
 
     const serverLoader = await import('./loaders/server');
     await (serverLoader.default as any)({ server });
-    this.setupWorkerShutdown('http');
   }
 
   private async startGrpcService() {
@@ -361,7 +381,6 @@ class Application {
     await startupStage('grpc.initialize', () =>
       this.grpcServerService!.initialize(),
     );
-    this.setupWorkerShutdown('grpc');
   }
 
   private setupWorkerShutdown(serviceType: string) {
@@ -369,7 +388,7 @@ class Application {
       if (msg === 'shutdown') {
         this.gracefulShutdown(serviceType);
       } else if (
-        serviceType === 'grpc' &&
+        (serviceType === 'grpc' || serviceType === 'all') &&
         typeof msg === 'object' &&
         msg &&
         'type' in msg &&
@@ -382,7 +401,7 @@ class Application {
         );
         cancelWaitingTriggers(msg.ids);
       } else if (
-        serviceType === 'http' &&
+        (serviceType === 'http' || serviceType === 'all') &&
         (msg === 'reregister-crons' || msg === 'scheduler-unavailable')
       ) {
         const { default: cronClient } = await import('./schedule/client');
@@ -401,12 +420,12 @@ class Application {
 
     try {
       const { triggerHistory } = await import('./cron/history');
-      await triggerHistory().interrupt(serviceType);
-      if (serviceType === 'http') {
+      for (const role of workerRoles(serviceType))
+        await triggerHistory().interrupt(role);
+      if (serviceType === 'http' || serviceType === 'all')
         await this.httpServerService?.shutdown();
-      } else {
+      if (serviceType === 'grpc' || serviceType === 'all')
         await this.grpcServerService?.shutdown();
-      }
       process.exit(0);
     } catch (error) {
       Logger.error(

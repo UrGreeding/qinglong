@@ -136,8 +136,14 @@ async function stopDirectBackend(context: LocalContext): Promise<void> {
   }
 }
 
+// QL_PANEL_MANAGER=node runs the backend directly, without the PM2 daemon.
+function usePm2(context: LocalContext): Promise<boolean> {
+  if (context.env.QL_PANEL_MANAGER === 'node') return Promise.resolve(false);
+  return executableAvailable('pm2', context.env);
+}
+
 export async function stopPanel(context: LocalContext): Promise<void> {
-  if (await executableAvailable('pm2', context.env))
+  if (await usePm2(context))
     await runProcess('pm2', ['delete', 'ecosystem.config.js'], {
       cwd: context.root,
       env: context.env,
@@ -166,7 +172,7 @@ export async function startPanel(
     'QL_UPGRADE_LAUNCHER_PID',
   ])
     delete options.env[name as keyof typeof options.env];
-  if (await executableAvailable('pm2', context.env)) {
+  if (await usePm2(context)) {
     const flushed = await runProcess('pm2', ['flush'], options);
     if (flushed.code === 0) {
       const started = await runProcess(
