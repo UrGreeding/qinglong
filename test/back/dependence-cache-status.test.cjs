@@ -98,6 +98,11 @@ test('dependency listing uses stored status until explicitly refreshed', async (
   stubModule('../../back/config/const', {
     LINUX_DEPENDENCE_COMMAND: { Alpine: {} },
   });
+  // Global Node packages are read from disk first; undefined means pnpm decides.
+  let globalPackages = {};
+  stubModule('../../back/shared/nodeGlobalPackage', {
+    nodeGlobalPackageInfo: async (name) => globalPackages[name],
+  });
   stubModule('../../back/shared/pLimit', {
     __esModule: true,
     default: {},
@@ -201,4 +206,15 @@ test('dependency listing uses stored status until explicitly refreshed', async (
   finishRefresh();
   await new Promise(setImmediate);
   assert.equal(second.job.state, 'completed');
+
+  // A readable global layout answers without starting pnpm.
+  globalPackages = {
+    'missing-package': '',
+    'present-package': 'present-package 1.0.0',
+  };
+  const direct = new DependenceService({}, {});
+  const probed = probes.length;
+  assert.equal(await direct.isDependenceInstalled(docs[1]), true);
+  assert.equal(await direct.isDependenceInstalled(docs[0]), false);
+  assert.equal(probes.length, probed);
 });

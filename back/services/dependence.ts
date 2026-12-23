@@ -24,6 +24,7 @@ import {
 } from '../config/util';
 import dayjs from 'dayjs';
 import taskLimit from '../shared/pLimit';
+import { nodeGlobalPackageInfo } from '../shared/nodeGlobalPackage';
 import { detectOS } from '../config/util';
 import { LINUX_DEPENDENCE_COMMAND } from '../config/const';
 import { t, tf } from '../shared/i18n';
@@ -260,7 +261,10 @@ export default class DependenceService {
     }
 
     const depInfo = (
-      await promiseExecSuccess(getGetCommand(dependency.type, depName))
+      (dependency.type === DependenceTypes.nodejs
+        ? await nodeGlobalPackageInfo(depName)
+        : undefined) ??
+      (await promiseExecSuccess(getGetCommand(dependency.type, depName)))
     )
       .replace(/\s{2,}/, ' ')
       .replace(/\s+$/, '');
@@ -485,7 +489,11 @@ export default class DependenceService {
               depVersion = _depVersion;
             }
           }
-          const depInfo = (await promiseExecSuccess(getCommand))
+          const depInfo = (
+            (isNodeDependence
+              ? await nodeGlobalPackageInfo(depName)
+              : undefined) ?? (await promiseExecSuccess(getCommand))
+          )
             .replace(/\s{2,}/, ' ')
             .replace(/\s+$/, '');
 
