@@ -715,7 +715,10 @@ test('another budget in the same worker retains fast polling and sees releases w
     return query(sql, options);
   });
   const next = other.acquire(await enqueue('foreign-next'));
-  await sleep(650);
+  // Fast polling (100 ms) reaches four reads well within 1.4 s even on a busy
+  // runner; the 500 ms saturated interval cannot. Do not count a fixed window.
+  const deadline = Date.now() + 1400;
+  while (snapshots < 4 && Date.now() < deadline) await sleep(20);
   assert.ok(snapshots >= 4, `foreign snapshots: ${snapshots}`);
   await budget.release('foreign-holder', first);
   const token = await next;
