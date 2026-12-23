@@ -1,0 +1,15 @@
+# Low-memory image: the official release image with this branch's backend,
+# shell scripts and entrypoint laid over it. The frontend and node_modules come
+# from the official image, so the branch must not change dependencies or src/.
+ARG QL_VERSION
+FROM whyour/qinglong:${QL_VERSION}
+
+COPY static/build/ /ql/static/build/
+COPY back/ /ql/back/
+COPY shell/ /ql/shell/
+COPY cli/src/ /ql/cli/src/
+COPY docker/docker-entrypoint.sh /ql/docker/docker-entrypoint.sh
+
+# Combined scheduler/panel worker and no PM2 daemon (see back/app.ts, shell/share.sh).
+ENV QL_PANEL_MANAGER=node \
+    QL_COMBINED_WORKER=true
